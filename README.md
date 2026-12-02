@@ -47,6 +47,7 @@ None of these are bugs in a single command. They are **missing limits and missin
 | A Bash command hangs | Every Bash call runs inside `tlimit`, which kills the whole process group at the limit (300 s default) |
 | Long commands start with no idea how long they take | Commands allowed more than 300 s must start with `# eta:<seconds> <what>`; the limit becomes `min(registry, eta × 2)` |
 | One network call inside a loop hangs the whole loop | Denied: `curl` without `--max-time`, `aws` without `--cli-read-timeout`, `gh … --watch`, `sleep ≥ 60`, `setsid`/`nohup`/`disown`, `while true`, and `while`/`until` without a visible bound |
+| Short poll loops are chained for an hour | Waits and status polls on one job (same ARN, URL, run id or command shape) add up per turn; past 10 min per job or 15 min per turn the next wait is denied, so Claude reports the status and remaining time and asks you. Your next message resets it |
 | Work finishes and Claude silently moves on | After a call over 60 s, a wait loop, an MCP call over 20 s, a kill, or a subagent run, Claude is told to report on the first line of its next reply |
 | Background work is forgotten | A ledger tracks every background Bash/Agent call; overdue or finished entries are pushed back to Claude on every tool call, and an unreported one blocks the stop once (the **background-ledger** skill lists and clears entries) |
 | Subagents run for an hour | Elapsed time is shown on every subagent tool call; past the limit (10 min default) its tools are denied, so it reports and stops |

@@ -360,13 +360,52 @@ def prepare_attach_cmd(key, cwd, extra):
                       f'Run `{TOOL} run {key}` once to build and install it.')
     pkg = android_package(cwd)
     if pkg:
-        # flutter attach takes the oldest VM address left in logcat, so a previous run's dead address would win; flutter run clears it the same way.
-        subprocess.run(['adb', '-s', key, 'logcat', '-c'], capture_output=True, timeout=15)
+        running = android_pid(key, pkg)
+        if running and not android_vm_url_of(key, running):
+            # Its address has left logcat, so nothing can find it: start it again.
+            subprocess.run(['adb', '-s', key, 'shell', 'am', 'force-stop', pkg], capture_output=True, timeout=15)
         p = subprocess.run(['adb', '-s', key, 'shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1'],
                            capture_output=True, text=True, timeout=15)
         if p.returncode != 0 or 'No activities found' in (p.stdout + p.stderr):
             return None, f'{key}: app ({pkg}) is not installed on this Android device. Run `{TOOL} run {key}` once to build and install it.'
+        url = android_vm_url(key, pkg)
+        if url:
+            return ['flutter', 'attach', '-d', key, f'--debug-url={url}', *extra], None
     return ['flutter', 'attach', '-d', key, *extra], None
+
+
+VM_URL_WAIT = 15
+
+
+def android_pid(key, pkg):
+    try:
+        out = subprocess.run(['adb', '-s', key, 'shell', 'pidof', pkg], capture_output=True, text=True, timeout=10).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out[0] if out else None
+
+
+def android_vm_url_of(key, pid):
+    try:
+        out = subprocess.run(['adb', '-s', key, 'logcat', '-d', '-s', 'flutter', f'--pid={pid}'],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.findall(r'Dart VM service is listening on (http://\S+)', out)
+    return found[-1] if found else None
+
+
+def android_vm_url(key, pkg):
+    """The VM address the app's current process printed. flutter attach alone takes the oldest address left in logcat,
+    which after any earlier run belongs to a dead process."""
+    deadline = time.time() + VM_URL_WAIT
+    while time.time() < deadline:
+        pid = android_pid(key, pkg)
+        url = pid and android_vm_url_of(key, pid)
+        if url:
+            return url
+        time.sleep(0.5)
+    return None
 
 
 def _start_or_attach(key, extra, me, purpose, cmd_list, wait_sec):

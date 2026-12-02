@@ -385,11 +385,15 @@ p = as_session(B, 'run', 'phone6')
 check('devctl: run with a known VM address reuses the app at once', p.returncode == 0 and 'already running' in p.stdout, p.stdout + p.stderr)
 as_session(B, 'stop', 'phone6')
 fake_app.kill()
-# attach clears logcat before starting the app (2026-12-02: flutter attach picked a previous run's dead VM address from logcat and never connected)
+# attach hands flutter the VM address of the app's current process (2026-12-02: flutter attach picked a previous run's
+# dead address from logcat and never connected; clearing logcat instead lost the address of an app that was already running)
 fake_bin = os.path.join(HOME, 'fake_adb_bin')
 os.makedirs(fake_bin, exist_ok=True)
 adb_calls = os.path.join(HOME, 'adb_calls')
-open(os.path.join(fake_bin, 'adb'), 'w').write(f'#!/bin/sh\necho "$*" >> {adb_calls}\nexit 0\n')
+logcat_out = os.path.join(HOME, 'logcat_out')
+open(os.path.join(fake_bin, 'adb'), 'w').write(
+    f'#!/bin/sh\necho "$*" >> {adb_calls}\n'
+    f'case "$*" in *pidof*) echo 4242;; *"logcat -d -s flutter --pid=4242"*) cat {logcat_out};; esac\nexit 0\n')
 os.chmod(os.path.join(fake_bin, 'adb'), 0o755)
 app_dir = os.path.join(HOME, 'fake_app')
 os.makedirs(os.path.join(app_dir, 'android', 'app'), exist_ok=True)
@@ -399,15 +403,20 @@ asf = SourceFileLoader('asf', dev).load_module()
 saved_path = os.environ['PATH']
 os.environ['PATH'] = fake_bin + ':' + saved_path
 try:
+    open(logcat_out, 'w').write('I flutter : The Dart VM service is listening on http://127.0.0.1:41234/abcd=/\n')
     cmd, err = asf.prepare_attach_cmd('phone7', app_dir, ['--dart-define=STAGE=dev'])
+    calls_before = len(open(adb_calls).read().splitlines())
+    open(logcat_out, 'w').write('')
+    asf.VM_URL_WAIT = 1
+    no_cmd, _ = asf.prepare_attach_cmd('phone7', app_dir, [])
 finally:
     os.environ['PATH'] = saved_path
 calls = open(adb_calls).read().splitlines()
-clear = '-s phone7 logcat -c'
-start = next((c for c in calls if 'monkey' in c), None)
-check('devctl: attach clears logcat on the Android device before starting the app',
-      err is None and cmd == ['flutter', 'attach', '-d', 'phone7', '--dart-define=STAGE=dev']
-      and clear in calls and start is not None and calls.index(clear) < calls.index(start), calls)
+check('devctl: attach passes the running app process\'s VM address and keeps logcat',
+      err is None and cmd == ['flutter', 'attach', '-d', 'phone7', '--debug-url=http://127.0.0.1:41234/abcd=/', '--dart-define=STAGE=dev']
+      and not any('logcat -c' in c for c in calls) and not any('force-stop' in c for c in calls[:calls_before]), (cmd, calls))
+check('devctl: an app running without a findable address is started again, then plain discovery is the fallback',
+      no_cmd == ['flutter', 'attach', '-d', 'phone7'] and any('force-stop co.example.app' in c for c in calls[calls_before:]), (no_cmd, calls))
 for f in fake:
     f.kill()
 

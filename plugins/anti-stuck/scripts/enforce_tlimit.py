@@ -7,7 +7,8 @@
   Rules see the code outside strings; a command with an eta line is also matched with strings and $VAR spelled
   out, so `"/path/tool" run` and `T=/path/tool; $T run` get the same limit as `/path/tool run`
 - Route rules from packs (~/.anti-stuck/packs/<pack>/route-rules.json): a command matching `pattern` is denied
-  with `message` unless the whole command matches `unless` (e.g. "flutter run" must go through anti-stuck-flutter)
+  with `message` unless the whole command matches `unless` (e.g. "flutter run" must go through anti-stuck-flutter).
+  A rule with "decision": "ask" does not deny: the call runs only after the user approves it in the permission prompt
 - Learned limit: a command with at least LEARN_MIN successful runs in the same directory gets max(LEARN_FLOOR,
   slowest of its last LEARN_RUNS runs x 1.5 + 30 s), never more than the registry limit. A kill or failure among
   those runs turns learning off, so the next run gets the full limit. A registry rule with "learn": false (device
@@ -18,7 +19,9 @@
   The eta line stays in the command so report_long_calls.py can compare estimate and actual
 - Calls that can hang a whole command are denied: curl without --max-time, aws without --cli-read-timeout,
   gh ... --watch, sleep >= 60, setsid/nohup/disown, endless loops and while/until loops without a visible bound
-- Calling tlimit directly is denied (no bypass)
+- Calling tlimit directly is denied (no bypass). The one exception is this hook's own wrapper sent back verbatim
+  (auto mode asks for that after a rewrite): it passes unchanged if its key matches the body and its limit is not
+  above what this hook would give now
 """
 import glob, hashlib, json, os, re, shlex, sys
 
@@ -172,27 +175,54 @@ def check_per_call_limits(u):
 
 
 def check_routes(code, cmd):
+    """Deny a routed command; return the message of an "ask" rule (user approval required) or None."""
+    ask = None
     for r in route_rules():
         try:
             hit = re.search(r['pattern'], code)
             spared = r.get('unless') and re.search(r['unless'], cmd)
         except (re.error, KeyError, TypeError):
             continue
-        if hit and not spared:
-            deny(r.get('message') or f"An anti-stuck pack routes this command elsewhere ({r['pattern']}).")
+        if not hit or spared:
+            continue
+        message = r.get('message') or f"An anti-stuck pack routes this command elsewhere ({r['pattern']})."
+        if r.get('decision') == 'ask':
+            ask = ask or message
+        else:
+            deny(message)
+    return ask
+
+
+def own_wrapper(cmd):
+    """The exact `tlimit <secs> <body> <key>[ <full>]` this hook produced, or None. Auto mode reviews a call before
+    PreToolUse hooks rewrite it, so a rewritten call can come back verbatim for review; it then passes unchanged."""
+    try:
+        t = shlex.split(cmd)
+    except ValueError:
+        return None
+    if len(t) not in (4, 5) or t[0] != TLIMIT or not t[1].isdigit() or not re.fullmatch(r'[0-9a-f]{40}', t[3]):
+        return None
+    if len(t) == 5 and not t[4].isdigit():
+        return None
+    if cmd != f"{shlex.quote(TLIMIT)} {t[1]} {shlex.quote(t[2])} {t[3]}" + (f' {t[4]}' if len(t) == 5 else ''):
+        return None
+    return int(t[1]), t[2], t[3]
 
 
 def main():
     data = json.load(sys.stdin)
     inp = data.get('tool_input') or {}
     cmd = inp.get('command', '')
-    if re.search(r'(^|[;&|(]\s*|\n\s*)(\S*/)?tlimit\s+\d', cmd):
+    wrapped_again = own_wrapper(cmd)
+    if wrapped_again is None and re.search(r'(^|[;&|(]\s*|\n\s*)(\S*/)?tlimit\s+\d', cmd):
         deny("Do not call tlimit directly. For a long command add '# eta:<seconds> <what>' (registered commands) "
              "or '# tlimit:1500' once after it was killed.")
+    if wrapped_again is not None:
+        cmd = wrapped_again[1]
     asked, eta, body = parse_header(cmd)
     code = code_only(body)
     check_per_call_limits(code)
-    check_routes(code, cmd)
+    ask = check_routes(code, cmd)
     norm = re.sub(r'\s+', ' ', re.sub(r'^\s*#\s*eta:[^\n]*\n', '', body)).strip()
     key = hashlib.sha1(norm.encode()).hexdigest()
     norm_code = re.sub(r'\s+', ' ', code).strip()
@@ -241,13 +271,27 @@ def main():
                  'tell the user the expected time before running it. The limit becomes min(registry, eta x 2).')
         secs = min(secs, max(eta * 2, 60))
 
+    if wrapped_again is not None:
+        given, _, given_key = wrapped_again
+        if given_key != key or given > secs:
+            deny(f'This tlimit call does not match what the timeout hook would run (limit {secs} s). '
+                 'Send the original command instead.')
+        out = {"hookEventName": "PreToolUse"}
+        if ask:
+            out.update(permissionDecision='ask', permissionDecisionReason=ask)
+        print(json.dumps({"hookSpecificOutput": out}))
+        return
+
     rotate_log()
     full = f' {limit}' if learned and limit > secs else ''
     wrapped = f"{shlex.quote(TLIMIT)} {secs} {shlex.quote(body)} {key}{full}"
     new = dict(inp)
     new['command'] = wrapped
     new['timeout'] = min(600000, secs * 1000 + 15000)
-    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": new}}))
+    out = {"hookEventName": "PreToolUse", "updatedInput": new}
+    if ask:
+        out.update(permissionDecision='ask', permissionDecisionReason=ask)
+    print(json.dumps({"hookSpecificOutput": out}))
 
 
 try:

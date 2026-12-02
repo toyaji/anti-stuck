@@ -1,7 +1,7 @@
 {
   "name": "anti-stuck",
   "displayName": "Anti-Stuck",
-  "version": "0.7.3",
+  "version": "0.7.5",
   "description": "Claude Code never waits forever: process-group time limits on every Bash call, eta declarations, per-call limit rules, forced reporting when long or background work ends, and subagent time budgets. Framework packs (e.g. anti-stuck-flutter) add their own rules.",
   "author": { "name": "toyaji" },
   "homepage": "https://github.com/toyaji/anti-stuck",
@@ -23,6 +23,22 @@
       "title": "Allow background Bash without asking",
       "description": "When off, run_in_background Bash is only allowed if your last message asked for background work.",
       "default": false
+    },
+    "wait_target_minutes": {
+      "type": "number",
+      "title": "Wait budget per target (minutes)",
+      "description": "Waits and polls on one external job (same ARN, URL, run id or command shape) add up; past this many minutes in one turn the next wait is denied so Claude reports and asks.",
+      "default": 10,
+      "min": 1,
+      "max": 120
+    },
+    "wait_turn_minutes": {
+      "type": "number",
+      "title": "Wait budget per turn (minutes)",
+      "description": "All waits and polls in one turn add up; past this many minutes the next wait is denied. Your next message resets it.",
+      "default": 15,
+      "min": 1,
+      "max": 240
     }
   }
 }

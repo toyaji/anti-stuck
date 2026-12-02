@@ -78,6 +78,25 @@ p = subprocess.run(wrapped, shell=True, capture_output=True, text=True, timeout=
 check('tlimit: killed at limit with 124', p.returncode == 124 and time.time() - t0 < 7, (p.returncode, time.time() - t0))
 check('tlimit: log under ANTI_STUCK_HOME', 'KILLED\t2\t' in open(os.path.join(HOME, 'logs', 'tlimit.log')).read())
 
+# auto mode reviews a call before the hook rewrites it, then asks for the rewritten call verbatim
+def resend(cmd):
+    _, out, _ = hook(CORE, 'enforce_tlimit.py', {'tool_name': 'Bash', 'cwd': '/tmp', 'tool_input': {'command': cmd}})
+    return json.loads(out)['hookSpecificOutput']
+_, wrapped = enforce('echo again > /tmp/anti-stuck-again.txt')
+o = resend(wrapped)
+check('rewrap: own wrapper passes unchanged', 'updatedInput' not in o and o.get('permissionDecision') is None, o)
+t = shlex.split(wrapped)
+TL = os.path.join(CORE, 'scripts', 'tlimit')
+check('rewrap: longer limit than the hook gave is denied',
+      resend(f"{shlex.quote(TL)} 900 {shlex.quote(t[2])} {t[3]}").get('permissionDecision') == 'deny')
+check('rewrap: body that does not match the key is denied',
+      resend(f"{shlex.quote(TL)} {t[1]} {shlex.quote('echo other')} {t[3]}").get('permissionDecision') == 'deny')
+check('rewrap: anything chained after the wrapper is denied', resend(wrapped + '; ls').get('permissionDecision') == 'deny')
+import hashlib
+bad = 'curl https://x.io'
+check('rewrap: a forbidden body is still denied even with a matching key',
+      resend(f"{shlex.quote(TL)} 300 {shlex.quote(bad)} {hashlib.sha1(bad.encode()).hexdigest()}").get('permissionDecision') == 'deny')
+
 # learned limits from past runs
 LOG = os.path.join(HOME, 'logs', 'tlimit.log')
 def key_of(cmd, cwd='/tmp'):
@@ -146,6 +165,19 @@ got, text = enforce('# eta:5 x\nflutter run -d x')
 check('pack route: flutter run -> anti-stuck-flutter', got == 'deny' and 'anti-stuck-flutter' in text, text)
 got, _ = enforce('adb -s x install a.apk')
 check('pack route: adb install -> devctl', got == 'deny')
+for cmd in ['adb disconnect localhost:44772', 'adb disconnect', 'adb -s localhost:1 reconnect', '# eta:20 x\ndevctl exec x -- adb reconnect',
+            '# eta:20 x\nanti-stuck-flutter exec x -- adb kill-server', 'adb tcpip 5555', 'adb usb', 'adb -s x root', '# eta:20 x\ndevctl exec x -- pkill -f adb',
+            'adb devices; adb disconnect localhost:2']:
+    got, text = enforce(cmd)
+    check(f'pack route: {cmd!r} needs user approval (ask)', got == 'ask' and 'Remote Test Lab' in text, (got, text))
+_, out, _ = hook(CORE, 'enforce_tlimit.py', {'tool_name': 'Bash', 'cwd': '/tmp', 'tool_input': {'command': 'adb disconnect localhost:2'}})
+check('pack route: ask still runs the command inside tlimit', 'tlimit' in json.loads(out)['hookSpecificOutput']['updatedInput']['command'], out)
+got, _ = enforce('adb kill-server')
+check('pack route: direct adb kill-server is still denied (deny beats ask)', got == 'deny')
+for cmd in ['adb connect localhost:44772', 'adb devices -l', 'adb -s x shell getprop ro.product.model', 'echo "adb disconnect"',
+            '# eta:20 x\ndevctl exec x -- adb shell pm reset-permissions co.x']:
+    got, text = enforce(cmd)
+    check(f'pack route: {cmd!r} runs without asking', got == 'allow', (got, text))
 got, text = enforce('# eta:200 build\ndevctl build -- flutter build apk')
 check('pack route: devctl form allowed, pack time limit applies', got == 'allow' and ' 400 ' in text, text)
 got, text = enforce('# eta:200 build\nanti-stuck-flutter build -- flutter build apk')
@@ -353,8 +385,94 @@ p = as_session(B, 'run', 'phone6')
 check('devctl: run with a known VM address reuses the app at once', p.returncode == 0 and 'already running' in p.stdout, p.stdout + p.stderr)
 as_session(B, 'stop', 'phone6')
 fake_app.kill()
+# attach clears logcat before starting the app (2026-12-02: flutter attach picked a previous run's dead VM address from logcat and never connected)
+fake_bin = os.path.join(HOME, 'fake_adb_bin')
+os.makedirs(fake_bin, exist_ok=True)
+adb_calls = os.path.join(HOME, 'adb_calls')
+open(os.path.join(fake_bin, 'adb'), 'w').write(f'#!/bin/sh\necho "$*" >> {adb_calls}\nexit 0\n')
+os.chmod(os.path.join(fake_bin, 'adb'), 0o755)
+app_dir = os.path.join(HOME, 'fake_app')
+os.makedirs(os.path.join(app_dir, 'android', 'app'), exist_ok=True)
+open(os.path.join(app_dir, 'android', 'app', 'build.gradle.kts'), 'w').write('applicationId = "co.example.app"\n')
+from importlib.machinery import SourceFileLoader
+asf = SourceFileLoader('asf', dev).load_module()
+saved_path = os.environ['PATH']
+os.environ['PATH'] = fake_bin + ':' + saved_path
+try:
+    cmd, err = asf.prepare_attach_cmd('phone7', app_dir, ['--dart-define=STAGE=dev'])
+finally:
+    os.environ['PATH'] = saved_path
+calls = open(adb_calls).read().splitlines()
+clear = '-s phone7 logcat -c'
+start = next((c for c in calls if 'monkey' in c), None)
+check('devctl: attach clears logcat on the Android device before starting the app',
+      err is None and cmd == ['flutter', 'attach', '-d', 'phone7', '--dart-define=STAGE=dev']
+      and clear in calls and start is not None and calls.index(clear) < calls.index(start), calls)
 for f in fake:
     f.kill()
+
+# ── wait budget (2026-11-18: seven Device Farm runs, each watched by chained 4-minute poll loops, ~1.5 h of waiting)
+def budget(event, session, cmd=None, tid=None, dur_ms=None):
+    payload = {'hook_event_name': event, 'session_id': session}
+    if cmd is not None:
+        payload.update(tool_name='Bash', tool_input={'command': cmd})
+    if tid:
+        payload['tool_use_id'] = tid
+    if dur_ms is not None:
+        payload['duration_ms'] = dur_ms
+    _, out, err = hook(CORE, 'wait_budget.py', payload)
+    return json.loads(out)['hookSpecificOutput'].get('permissionDecision', 'allow') if out else 'allow'
+
+def poll_loop(run):
+    return ('for i in $(seq 1 8); do aws --cli-read-timeout 30 devicefarm get-run '
+            f'--arn "arn:aws:devicefarm:us-west-2:1234:run:proj/{run}" --query run.status; sleep 30; done')
+
+calls = 0
+def waited(session, cmd, secs):
+    """One call through Pre and Post; returns the Pre decision."""
+    global calls
+    calls += 1
+    tid = f'toolu_{calls}'
+    got = budget('PreToolUse', session, cmd, tid)
+    if got == 'allow':
+        wrapped = enforce(cmd)[1]
+        budget('PostToolUse', session, wrapped, tid, secs * 1000)
+    return got
+
+S = 'sess-incident'
+got = [waited(S, poll_loop('r1'), 240) for _ in range(3)]
+check('wait budget: 4-min poll loops on one run — 1st and 2nd run, 3rd denied', got == ['allow', 'allow', 'deny'], got)
+_, out, _ = hook(CORE, 'wait_budget.py', {'hook_event_name': 'PreToolUse', 'session_id': S, 'tool_name': 'Bash',
+                                          'tool_input': {'command': poll_loop('r1')}, 'tool_use_id': 'toolu_x'})
+reason = json.loads(out)['hookSpecificOutput']['permissionDecisionReason']
+check('wait budget: denial says report status and remaining time, ask, end the turn',
+      all(w in reason for w in ('current status', 'remaining time', 'keep waiting', 'end your turn')), reason)
+check('wait budget: over budget, one status check per target still runs',
+      waited(S, 'aws --cli-read-timeout 30 devicefarm get-run --arn arn:aws:devicefarm:us-west-2:1234:run:proj/r1', 2) == 'allow')
+check('wait budget: ... but not a second one',
+      waited(S, 'aws --cli-read-timeout 30 devicefarm get-run --arn arn:aws:devicefarm:us-west-2:1234:run:proj/r1', 2) == 'deny')
+check('wait budget: another run is a new target', waited(S, poll_loop('r2'), 240) == 'allow')
+check('wait budget: 15 min per turn across targets', waited(S, poll_loop('r2'), 240) == 'deny')
+check('wait budget: plain commands are never charged or denied', waited(S, 'ls', 1) == 'allow' and waited(S, 'git status', 1) == 'allow')
+check('wait budget: another session has its own budget', waited('sess-other', poll_loop('r1'), 240) == 'allow')
+budget('UserPromptSubmit', S)
+check('wait budget: a new user message resets it', waited(S, poll_loop('r1'), 240) == 'allow')
+
+S2 = 'sess-shape'
+loop_var = 'for i in $(seq 1 8); do aws --cli-read-timeout 30 devicefarm list-jobs --arn "$RUN_ARN"; sleep 30; done'
+got = [waited(S2, loop_var, 240) for _ in range(3)]
+check('wait budget: no id in the command -> same command shape is one target', got == ['allow', 'allow', 'deny'], got)
+budget('UserPromptSubmit', S2)
+got = [waited(S2, 'sleep 50; gh run view 987654 --json status', 55) for _ in range(12)]
+check('wait budget: separate sleep + status calls add up too (10 min on gh run 987654)', got.index('deny') == 10, got)
+budget('UserPromptSubmit', S2)
+for _ in range(20):
+    waited(S2, 'sleep 2; npm test', 250)
+check('wait budget: a short sleep before real work is charged only its sleep', waited(S2, poll_loop('r9'), 240) == 'allow')
+budget('UserPromptSubmit', S2)
+budget('PreToolUse', S2, poll_loop('r7'), 'toolu_killed')  # killed: no PostToolUse
+state = json.load(open(os.path.join(HOME, 'state', 'wait-budget', S2 + '.json')))
+check('wait budget: a call without PostToolUse stays pending until the next call', 'toolu_killed' in state['pending'], state)
 
 # ── old names keep working for one release
 p = subprocess.run([os.path.join(CORE, 'scripts', 'stuck-bg'), 'list'], capture_output=True, text=True, timeout=10, env=ENV)

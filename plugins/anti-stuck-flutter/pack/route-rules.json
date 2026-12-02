@@ -2,6 +2,11 @@
   "_doc": "Commands that must go through anti-stuck-flutter so sessions never fight over a device or kill each other's apps.",
   "rules": [
     {
+      "pattern": "\\badb\\b[^\\n;&|]*\\s(disconnect|reconnect|kill-server|usb|tcpip|root|unroot|reboot)\\b|\\b(pkill|killall)\\b[^\\n;&|]*\\badb\\b",
+      "decision": "ask",
+      "message": "This command drops adb connections that other sessions may be using (disconnect/reconnect/kill-server/usb/tcpip/root/unroot/reboot, or killing adb). Two sessions doing this to each other on Samsung Remote Test Lab locked both out for hours. It runs only if the user approves it here. If you only need a device, run `{{TOOL}} status` and use the existing connection, or `{{TOOL}} wait <device> \"purpose\"`; never disconnect a device another session holds."
+    },
+    {
       "pattern": "\\bflutter\\s+(run|attach|install|drive|build)\\b|\\bflutter\\s+test\\b[^\\n;&|]*integration_test|\\bflutter\\s+emulators\\s+--launch\\b|\\bpatrol\\s+(test|develop|build)\\b|\\bfastlane\\b|\\bgradlew\\b[^\\n;&|]*\\b(assemble|install|bundle)|\\badb\\b[^\\n;&|]*\\b(install|uninstall|reboot|emu|kill-server|shell\\s+(am|pm|input|monkey))\\b|(^|[\\s;&|(])emulator\\s+-avd\\b|\\bxcrun\\s+simctl\\s+(boot|shutdown|install|uninstall|launch|terminate|erase)\\b|\\b(pkill|killall)\\b[^\\n;&|]*(flutter|dart|emulator|qemu|adb|Simulator|gradle)",
       "unless": "^\\s*(#[^\\n]*\\n\\s*)*(\\S*/)?(anti-stuck-flutter|devctl)\\b",
       "message": "Devices, emulators and heavy builds are shared between sessions through the anti-stuck-flutter device ledger. The command is `{{TOOL}}` (see the device-ledger skill). Run `{{TOOL}} status` first, then `{{TOOL}} attach <device> [flutter attach args]` (fast: launches the already-installed app without Xcode/Gradle build when no native code changed), `{{TOOL}} run <device> [flutter run args]` (full native build + install), `{{TOOL}} exec <device> -- <cmd>`, `{{TOOL}} build -- <cmd>` or `{{TOOL}} emu <avd>`. If another session owns the device, `{{TOOL}} wait <device> \"purpose\"`; when done, `{{TOOL}} release <device>`. Never kill other sessions' apps or emulators (pkill etc.)."

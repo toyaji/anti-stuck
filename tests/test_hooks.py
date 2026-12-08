@@ -491,6 +491,42 @@ check('compat: devctl forwards to anti-stuck-flutter', p.returncode == 0 and ('n
 p = subprocess.run([os.path.join(CORE, 'scripts', 'anti-stuck')], capture_output=True, text=True, timeout=10, env=ENV)
 check('anti-stuck without a subcommand prints usage', p.returncode == 2 and 'bg list' in p.stdout, p.stdout)
 
+# ── iOS real device: a locked iPhone is refused before flutter starts (it would hang on the VM address)
+import importlib.machinery, importlib.util
+fakebin = os.path.join(HOME, 'fakebin')
+os.makedirs(fakebin, exist_ok=True)
+xcrun = os.path.join(fakebin, 'xcrun')
+open(xcrun, 'w').write('#!/bin/sh\n'
+                       '[ -n "$FAKE_LOCK_FAIL" ] && exit 1\n'
+                       'while [ $# -gt 0 ]; do [ "$1" = --json-output ] && out=$2; shift; done\n'
+                       'echo "{\\"result\\": {\\"passcodeRequired\\": $FAKE_LOCKED}}" > "$out"\n')
+os.chmod(xcrun, 0o755)
+IPHONE = '00008110-0018254A3686401E'
+LOCK_PATH = fakebin + ':' + CLEAN_PATH
+saved = {k: os.environ.get(k) for k in ('PATH', 'ANTI_STUCK_HOME')}
+os.environ.update(PATH=LOCK_PATH, ANTI_STUCK_HOME=HOME)
+loader = importlib.machinery.SourceFileLoader('asf', dev)
+asf = importlib.util.module_from_spec(importlib.util.spec_from_loader('asf', loader))
+loader.exec_module(asf)
+os.makedirs(asf.STATE, exist_ok=True)
+os.environ['FAKE_LOCKED'] = 'true'
+check('ios lock: passcodeRequired true -> locked', asf.ios_device_locked(IPHONE) is True)
+os.environ['FAKE_LOCKED'] = 'false'
+check('ios lock: passcodeRequired false -> unlocked', asf.ios_device_locked(IPHONE) is False)
+os.environ['FAKE_LOCK_FAIL'] = '1'
+check('ios lock: devicectl fails -> unknown, not blocking', asf.ios_device_locked(IPHONE) is None)
+for k in ('FAKE_LOCK_FAIL', 'FAKE_LOCKED'):
+    del os.environ[k]
+for k, v in saved.items():
+    if v is None:
+        os.environ.pop(k, None)
+    else:
+        os.environ[k] = v
+p = subprocess.run([dev, 'run', IPHONE], capture_output=True, text=True, timeout=15,
+                   env={**ENV, 'PATH': LOCK_PATH, 'FAKE_LOCKED': 'true', 'ANTI_STUCK_SESSION_PID': str(os.getpid())})
+check('ios lock: run on a locked iPhone exits at once and frees the device',
+      p.returncode != 0 and 'locked' in p.stderr and not (ledger_dev(IPHONE) or {}).get('owner'), p.stdout + p.stderr)
+
 shutil.rmtree(HOME, ignore_errors=True)
 print(f'\n{"ALL PASS" if fails == 0 else f"{fails} FAILED"}')
 sys.exit(1 if fails else 0)

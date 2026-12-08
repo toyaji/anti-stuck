@@ -336,6 +336,26 @@ def android_package(cwd):
     return None
 
 
+def ios_device_locked(key):
+    """True if the real iOS device needs its passcode now, None if devicectl cannot tell.
+    A locked device refuses `devicectl device process launch --start-stopped`; flutter then falls back to driving Xcode
+    and waits for a VM address that never comes."""
+    out = os.path.join(STATE, f'lockstate-{os.getpid()}.json')
+    try:
+        p = subprocess.run(['xcrun', 'devicectl', 'device', 'info', 'lockState', '--device', key, '-t', '10', '-q',
+                            '--json-output', out], capture_output=True, text=True, timeout=20)
+        if p.returncode != 0:
+            return None
+        return bool(json.load(open(out))['result']['passcodeRequired'])
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+
+
 def prepare_attach_cmd(key, cwd, extra):
     if IOS_SIM_RE.match(key):
         bid = ios_bundle_id(cwd)
@@ -419,6 +439,11 @@ def _start_or_attach(key, extra, me, purpose, cmd_list, wait_sec):
             print(describe(key, d, me) + f'\n-> My app is already running. Do not rebuild — hot reload / restart through Marionette.')
             return
         starting = app if app and alive(app['pid']) else None
+        if not starting and IOS_DEV_RE.match(key) and ios_device_locked(key):
+            free_device(led, key)
+            sys.exit(f'{key}: the iPhone is locked, so iOS refuses to launch the app for debugging and flutter would hang '
+                     'waiting for the VM address. Ask the user to unlock it (and set Auto-Lock to Never while developing), '
+                     'then run this again.')
         if not starting:
             proc, log = _launch(key, d, cwd, extra, cmd_list)
     if starting:

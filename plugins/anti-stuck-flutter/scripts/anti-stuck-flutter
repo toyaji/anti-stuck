@@ -336,6 +336,26 @@ def android_package(cwd):
     return None
 
 
+def ios_device_locked(key):
+    """True if the real iOS device needs its passcode now, None if devicectl cannot tell.
+    A locked device refuses `devicectl device process launch --start-stopped`; flutter then falls back to driving Xcode
+    and waits for a VM address that never comes."""
+    out = os.path.join(STATE, f'lockstate-{os.getpid()}.json')
+    try:
+        p = subprocess.run(['xcrun', 'devicectl', 'device', 'info', 'lockState', '--device', key, '-t', '10', '-q',
+                            '--json-output', out], capture_output=True, text=True, timeout=20)
+        if p.returncode != 0:
+            return None
+        return bool(json.load(open(out))['result']['passcodeRequired'])
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        try:
+            os.remove(out)
+        except OSError:
+            pass
+
+
 def prepare_attach_cmd(key, cwd, extra):
     if IOS_SIM_RE.match(key):
         bid = ios_bundle_id(cwd)
@@ -360,13 +380,52 @@ def prepare_attach_cmd(key, cwd, extra):
                       f'Run `{TOOL} run {key}` once to build and install it.')
     pkg = android_package(cwd)
     if pkg:
-        # flutter attach takes the oldest VM address left in logcat, so a previous run's dead address would win; flutter run clears it the same way.
-        subprocess.run(['adb', '-s', key, 'logcat', '-c'], capture_output=True, timeout=15)
+        running = android_pid(key, pkg)
+        if running and not android_vm_url_of(key, running):
+            # Its address has left logcat, so nothing can find it: start it again.
+            subprocess.run(['adb', '-s', key, 'shell', 'am', 'force-stop', pkg], capture_output=True, timeout=15)
         p = subprocess.run(['adb', '-s', key, 'shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1'],
                            capture_output=True, text=True, timeout=15)
         if p.returncode != 0 or 'No activities found' in (p.stdout + p.stderr):
             return None, f'{key}: app ({pkg}) is not installed on this Android device. Run `{TOOL} run {key}` once to build and install it.'
+        url = android_vm_url(key, pkg)
+        if url:
+            return ['flutter', 'attach', '-d', key, f'--debug-url={url}', *extra], None
     return ['flutter', 'attach', '-d', key, *extra], None
+
+
+VM_URL_WAIT = 15
+
+
+def android_pid(key, pkg):
+    try:
+        out = subprocess.run(['adb', '-s', key, 'shell', 'pidof', pkg], capture_output=True, text=True, timeout=10).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out[0] if out else None
+
+
+def android_vm_url_of(key, pid):
+    try:
+        out = subprocess.run(['adb', '-s', key, 'logcat', '-d', '-s', 'flutter', f'--pid={pid}'],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.findall(r'Dart VM service is listening on (http://\S+)', out)
+    return found[-1] if found else None
+
+
+def android_vm_url(key, pkg):
+    """The VM address the app's current process printed. flutter attach alone takes the oldest address left in logcat,
+    which after any earlier run belongs to a dead process."""
+    deadline = time.time() + VM_URL_WAIT
+    while time.time() < deadline:
+        pid = android_pid(key, pkg)
+        url = pid and android_vm_url_of(key, pid)
+        if url:
+            return url
+        time.sleep(0.5)
+    return None
 
 
 def _start_or_attach(key, extra, me, purpose, cmd_list, wait_sec):
@@ -380,6 +439,11 @@ def _start_or_attach(key, extra, me, purpose, cmd_list, wait_sec):
             print(describe(key, d, me) + f'\n-> My app is already running. Do not rebuild — hot reload / restart through Marionette.')
             return
         starting = app if app and alive(app['pid']) else None
+        if not starting and IOS_DEV_RE.match(key) and ios_device_locked(key):
+            free_device(led, key)
+            sys.exit(f'{key}: the iPhone is locked, so iOS refuses to launch the app for debugging and flutter would hang '
+                     'waiting for the VM address. Ask the user to unlock it (and set Auto-Lock to Never while developing), '
+                     'then run this again.')
         if not starting:
             proc, log = _launch(key, d, cwd, extra, cmd_list)
     if starting:

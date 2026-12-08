@@ -385,11 +385,15 @@ p = as_session(B, 'run', 'phone6')
 check('devctl: run with a known VM address reuses the app at once', p.returncode == 0 and 'already running' in p.stdout, p.stdout + p.stderr)
 as_session(B, 'stop', 'phone6')
 fake_app.kill()
-# attach clears logcat before starting the app (2026-12-02: flutter attach picked a previous run's dead VM address from logcat and never connected)
+# attach hands flutter the VM address of the app's current process (2026-12-02: flutter attach picked a previous run's
+# dead address from logcat and never connected; clearing logcat instead lost the address of an app that was already running)
 fake_bin = os.path.join(HOME, 'fake_adb_bin')
 os.makedirs(fake_bin, exist_ok=True)
 adb_calls = os.path.join(HOME, 'adb_calls')
-open(os.path.join(fake_bin, 'adb'), 'w').write(f'#!/bin/sh\necho "$*" >> {adb_calls}\nexit 0\n')
+logcat_out = os.path.join(HOME, 'logcat_out')
+open(os.path.join(fake_bin, 'adb'), 'w').write(
+    f'#!/bin/sh\necho "$*" >> {adb_calls}\n'
+    f'case "$*" in *pidof*) echo 4242;; *"logcat -d -s flutter --pid=4242"*) cat {logcat_out};; esac\nexit 0\n')
 os.chmod(os.path.join(fake_bin, 'adb'), 0o755)
 app_dir = os.path.join(HOME, 'fake_app')
 os.makedirs(os.path.join(app_dir, 'android', 'app'), exist_ok=True)
@@ -399,15 +403,20 @@ asf = SourceFileLoader('asf', dev).load_module()
 saved_path = os.environ['PATH']
 os.environ['PATH'] = fake_bin + ':' + saved_path
 try:
+    open(logcat_out, 'w').write('I flutter : The Dart VM service is listening on http://127.0.0.1:41234/abcd=/\n')
     cmd, err = asf.prepare_attach_cmd('phone7', app_dir, ['--dart-define=STAGE=dev'])
+    calls_before = len(open(adb_calls).read().splitlines())
+    open(logcat_out, 'w').write('')
+    asf.VM_URL_WAIT = 1
+    no_cmd, _ = asf.prepare_attach_cmd('phone7', app_dir, [])
 finally:
     os.environ['PATH'] = saved_path
 calls = open(adb_calls).read().splitlines()
-clear = '-s phone7 logcat -c'
-start = next((c for c in calls if 'monkey' in c), None)
-check('devctl: attach clears logcat on the Android device before starting the app',
-      err is None and cmd == ['flutter', 'attach', '-d', 'phone7', '--dart-define=STAGE=dev']
-      and clear in calls and start is not None and calls.index(clear) < calls.index(start), calls)
+check('devctl: attach passes the running app process\'s VM address and keeps logcat',
+      err is None and cmd == ['flutter', 'attach', '-d', 'phone7', '--debug-url=http://127.0.0.1:41234/abcd=/', '--dart-define=STAGE=dev']
+      and not any('logcat -c' in c for c in calls) and not any('force-stop' in c for c in calls[:calls_before]), (cmd, calls))
+check('devctl: an app running without a findable address is started again, then plain discovery is the fallback',
+      no_cmd == ['flutter', 'attach', '-d', 'phone7'] and any('force-stop co.example.app' in c for c in calls[calls_before:]), (no_cmd, calls))
 for f in fake:
     f.kill()
 
@@ -481,6 +490,42 @@ p = subprocess.run([os.path.join(FLUTTER, 'scripts', 'devctl'), 'status'], captu
 check('compat: devctl forwards to anti-stuck-flutter', p.returncode == 0 and ('no devices' in p.stdout or 'phone' in p.stdout), p.stdout + p.stderr)
 p = subprocess.run([os.path.join(CORE, 'scripts', 'anti-stuck')], capture_output=True, text=True, timeout=10, env=ENV)
 check('anti-stuck without a subcommand prints usage', p.returncode == 2 and 'bg list' in p.stdout, p.stdout)
+
+# ── iOS real device: a locked iPhone is refused before flutter starts (it would hang on the VM address)
+import importlib.machinery, importlib.util
+fakebin = os.path.join(HOME, 'fakebin')
+os.makedirs(fakebin, exist_ok=True)
+xcrun = os.path.join(fakebin, 'xcrun')
+open(xcrun, 'w').write('#!/bin/sh\n'
+                       '[ -n "$FAKE_LOCK_FAIL" ] && exit 1\n'
+                       'while [ $# -gt 0 ]; do [ "$1" = --json-output ] && out=$2; shift; done\n'
+                       'echo "{\\"result\\": {\\"passcodeRequired\\": $FAKE_LOCKED}}" > "$out"\n')
+os.chmod(xcrun, 0o755)
+IPHONE = '00008110-0018254A3686401E'
+LOCK_PATH = fakebin + ':' + CLEAN_PATH
+saved = {k: os.environ.get(k) for k in ('PATH', 'ANTI_STUCK_HOME')}
+os.environ.update(PATH=LOCK_PATH, ANTI_STUCK_HOME=HOME)
+loader = importlib.machinery.SourceFileLoader('asf', dev)
+asf = importlib.util.module_from_spec(importlib.util.spec_from_loader('asf', loader))
+loader.exec_module(asf)
+os.makedirs(asf.STATE, exist_ok=True)
+os.environ['FAKE_LOCKED'] = 'true'
+check('ios lock: passcodeRequired true -> locked', asf.ios_device_locked(IPHONE) is True)
+os.environ['FAKE_LOCKED'] = 'false'
+check('ios lock: passcodeRequired false -> unlocked', asf.ios_device_locked(IPHONE) is False)
+os.environ['FAKE_LOCK_FAIL'] = '1'
+check('ios lock: devicectl fails -> unknown, not blocking', asf.ios_device_locked(IPHONE) is None)
+for k in ('FAKE_LOCK_FAIL', 'FAKE_LOCKED'):
+    del os.environ[k]
+for k, v in saved.items():
+    if v is None:
+        os.environ.pop(k, None)
+    else:
+        os.environ[k] = v
+p = subprocess.run([dev, 'run', IPHONE], capture_output=True, text=True, timeout=15,
+                   env={**ENV, 'PATH': LOCK_PATH, 'FAKE_LOCKED': 'true', 'ANTI_STUCK_SESSION_PID': str(os.getpid())})
+check('ios lock: run on a locked iPhone exits at once and frees the device',
+      p.returncode != 0 and 'locked' in p.stderr and not (ledger_dev(IPHONE) or {}).get('owner'), p.stdout + p.stderr)
 
 shutil.rmtree(HOME, ignore_errors=True)
 print(f'\n{"ALL PASS" if fails == 0 else f"{fails} FAILED"}')
